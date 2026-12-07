@@ -25,38 +25,65 @@ from qc_helpers import (
     update_etf_history,
     update_xs_history,
 )
-from risk import equity_vol_ratio, ewma_cov, shrink_to_diag
+from risk import (
+    class_vol_ratios,
+    equity_vol_ratio,
+    ewma_cov,
+    portfolio_vol_ratio,
+    shrink_to_diag,
+)
 from sleeve_macro import generate_macro_sleeve
 from sleeve_mr import generate_mr_sleeve
 from sleeve_xs_equity import generate_xs_equity_sleeve
 from types_spec import FundamentalSnapshot, SleeveOutput
 
 
+class IBKRProTieredFeeModel(FeeModel):
+    """IBKR Pro USD Tiered equity fee model ($0.35 min + pass-through, 1% cap)."""
+
+    def get_order_fee(self, parameters: OrderFeeParameters) -> OrderFee:
+        qty = float(parameters.order.absolute_quantity)
+        price = float(parameters.security.price)
+        trade_val = qty * price
+        if qty <= 0.0 or trade_val <= 0.0:
+            return OrderFee.ZERO
+        commission = max(0.35, qty * 0.0035)
+        passthrough = max(0.05, qty * 0.0005)
+        fee = min(commission + passthrough, trade_val * 0.01)
+        return OrderFee(CashAmount(fee, "USD"))
+
+
 class PathBMultiSleeveAlgorithm(QCAlgorithm):
-    """QuantConnect LEAN v2.5 adapter for Path A v3 (Macro + MR + 2-Factor Hedged XS)."""
+    """QuantConnect LEAN v2.5 adapter for v4.1 Multi-Asset Reg T Macro + MR."""
 
     def initialize(self) -> None:
         self.cfg = PathBConfig()
         validate_config(self.cfg)
+        self.tickers_by_class = self.cfg.tickers_by_class()
 
         self.settings.daily_precise_end_time = True
         self.settings.seed_initial_prices = True
-        self.settings.minimum_order_margin_portfolio_percentage = 0.001
+        # 0.5% margin floor ($50 margin / $100 notional at 2x leverage on $10k)
+        self.settings.minimum_order_margin_portfolio_percentage = 0.005
 
-        start_str = self.cfg.window_c_locked_start if self.cfg.run_window_c else self.cfg.train_start
-        end_str = self.cfg.window_c_end if self.cfg.run_window_c else self.cfg.train_end
-        start_dt = datetime.strptime(start_str, "%Y-%m-%d")
-        end_dt = datetime.strptime(end_str, "%Y-%m-%d")
-        self.max_allowed_end_date: date = end_dt.date()
+        self.max_allowed_end_date: Optional[date] = None
+        if not self.live_mode:
+            start_str = self.cfg.window_c_locked_start if self.cfg.run_window_c else self.cfg.train_start
+            end_str = self.cfg.window_c_end if self.cfg.run_window_c else self.cfg.train_end
+            start_dt = datetime.strptime(start_str, "%Y-%m-%d")
+            end_dt = datetime.strptime(end_str, "%Y-%m-%d")
+            self.max_allowed_end_date = end_dt.date()
 
-        self.set_start_date(start_dt.year, start_dt.month, start_dt.day)
-        self.set_end_date(end_dt.year, end_dt.month, end_dt.day)
-        if self.end_date.date() > self.max_allowed_end_date:
-            raise ValueError(
-                f"Backtest end-date violation: {self.end_date.date()} > {self.max_allowed_end_date}"
-            )
+            self.set_start_date(start_dt.year, start_dt.month, start_dt.day)
+            self.set_end_date(end_dt.year, end_dt.month, end_dt.day)
+            if self.end_date.date() > self.max_allowed_end_date:
+                raise ValueError(
+                    f"Backtest end-date violation: {self.end_date.date()} > {self.max_allowed_end_date}"
+                )
 
+        # Sets $10,000 for backtests and QC Paper Trading (ignored by live IBKR/Alpaca)
         self.set_cash(self.cfg.starting_cash)
+        
         self.set_brokerage_model(
             BrokerageName.INTERACTIVE_BROKERS_BROKERAGE,
             AccountType.MARGIN,
@@ -77,9 +104,9 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
                 dict.fromkeys([self.cfg.benchmark] + list(self.cfg.xs_hedge_tickers) + [self.cfg.cash_ticker])
             )
 
+        etf_norm = DataNormalizationMode.RAW if self.live_mode else DataNormalizationMode.ADJUSTED
         for ticker in etfs_to_add:
-            res = Resolution.MINUTE if (self.cfg.use_mr and ticker in self.mr_set) else Resolution.HOUR
-            sec = self.add_equity(ticker, res, data_normalization_mode=DataNormalizationMode.ADJUSTED)
+            sec = self.add_equity(ticker, Resolution.MINUTE, data_normalization_mode=etf_norm)
             self._register_symbol(sec.symbol, ticker)
 
         self.set_benchmark(self.cfg.benchmark)
@@ -111,6 +138,7 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
         self.xs_initialized: bool = False
         self.rebalance_macro_flag: bool = True
         self.rebalance_xs_flag: bool = True
+        self.last_fast_cut_date: Optional[date] = None
 
         self.prev_w_macro: dict[str, float] = {}
         self.prev_w_mr: dict[str, float] = {}
@@ -138,10 +166,10 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
         self.last_logged_quarter: Optional[tuple[int, int]] = None
 
         self.schedule.on(
-            self.date_rules.week_end(self.cfg.benchmark),
+            self.date_rules.month_start(self.cfg.benchmark),
             self.time_rules.after_market_open(self.cfg.benchmark, 5),
             self._flag_macro_rebalance,
-        )
+        )  
         self.schedule.on(
             self.date_rules.every_day(self.cfg.benchmark),
             self.time_rules.before_market_close(self.cfg.benchmark, 10),
@@ -164,11 +192,16 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
             self.sym_to_key[sym.value] = key
 
     def _custom_security_initializer(self, security: Any) -> None:
-        mode = DataNormalizationMode.ADJUSTED if security.symbol.value in self.etf_set else DataNormalizationMode.RAW
-        security.set_data_normalization_mode(mode)
-        security.set_fee_model(InteractiveBrokersFeeModel())
+        if self.live_mode:
+            security.set_data_normalization_mode(DataNormalizationMode.RAW)
+            # Penalize simulated paper fills by 5 bps per side (remove for funded live)
+            security.set_slippage_model(ConstantSlippageModel(0.0005))
+        else:
+            mode = DataNormalizationMode.ADJUSTED if security.symbol.value in self.etf_set else DataNormalizationMode.RAW
+            security.set_data_normalization_mode(mode)
+            security.set_fee_model(IBKRProTieredFeeModel())
+            security.set_margin_interest_rate_model(ShortMarginInterestRateModel())
         security.set_shortable_provider(InteractiveBrokersShortableProvider())
-        security.set_margin_interest_rate_model(ShortMarginInterestRateModel())
         security.set_leverage(float(self.cfg.leverage))
 
     def _flag_macro_rebalance(self) -> None:
@@ -274,9 +307,98 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
                     rec[2] = l_px
                 rec[3] = c_px
 
+    def _apply_all_asset_fast_brake(
+        self,
+        today: date,
+        px_daily: pd.DataFrame,
+        cov_fast: pd.DataFrame,
+        cov_slow: pd.DataFrame,
+    ) -> bool:
+        """Monotonically de-risk spiking classes or Macro book with cooldown and floor."""
+        if not self.w_macro_cache or cov_fast.empty or cov_slow.empty:
+            return False
+
+        cooldown = int(self.cfg.fast_derisk_cooldown_days)
+        if (
+            cooldown > 0
+            and self.last_fast_cut_date is not None
+            and (today - self.last_fast_cut_date).days < cooldown
+        ):
+            return False
+
+        cls_vrs = class_vol_ratios(
+            cov_fast, cov_slow, self.tickers_by_class, vol_floor=float(self.cfg.vol_floor)
+        )
+        port_vr = portfolio_vol_ratio(
+            self.w_macro_cache,
+            cov_fast,
+            cov_slow,
+            tickers=self.cfg.macro_tickers,
+            min_diag=float(self.cfg.cov_min_diag),
+            vol_floor=float(self.cfg.vol_floor),
+        )
+        cls_thresh = float(self.cfg.fast_derisk_vol_ratio)
+        port_thresh = float(self.cfg.portfolio_fast_derisk_ratio)
+
+        spiking_classes: list[str] = []
+        for cls_name, vr in cls_vrs.items():
+            if vr > cls_thresh:
+                cls_gross = sum(
+                    abs(float(self.w_macro_cache.get(t, 0.0)))
+                    for t in self.tickers_by_class[cls_name]
+                )
+                if cls_gross > 0.10:
+                    spiking_classes.append(cls_name)
+
+        old_gross = sum(abs(float(self.w_macro_cache.get(t, 0.0))) for t in self.cfg.macro_tickers)
+        port_spike = port_vr > port_thresh and old_gross > 0.20
+        if not spiking_classes and not port_spike:
+            return False
+
+        trimmed = dict(self.w_macro_cache)
+        if spiking_classes:
+            macro_fast = generate_macro_sleeve(px_daily, cov_fast, cov_slow, self.cfg)
+            for cls_name in spiking_classes:
+                for t in self.tickers_by_class[cls_name]:
+                    w_old = float(trimmed.get(t, 0.0))
+                    if abs(w_old) <= 1e-9:
+                        continue
+                    w_cand = float(macro_fast.weights.get(t, 0.0))
+                    if w_old > 0.0:
+                        trimmed[t] = min(w_old, max(0.0, w_cand))
+                    else:
+                        trimmed[t] = max(w_old, min(0.0, w_cand))
+
+        if port_spike:
+            min_scale = float(self.cfg.fast_derisk_min_scale)
+            brake = max(min_scale, min(1.0, 1.0 / port_vr))
+            for t in self.cfg.macro_tickers:
+                w_old = float(self.w_macro_cache.get(t, 0.0))
+                w_cur = float(trimmed.get(t, 0.0))
+                if abs(w_cur) > 1e-9:
+                    cap_abs = min(abs(w_cur), abs(w_old) * brake)
+                    trimmed[t] = math.copysign(cap_abs, w_cur)
+
+        new_gross = sum(abs(float(trimmed.get(t, 0.0))) for t in self.cfg.macro_tickers)
+        if (old_gross - new_gross) > float(self.cfg.band):
+            self.w_macro_cache = trimmed
+            self.last_fast_cut_date = today
+            self.fast_cuts += 1
+            cls_tag = (
+                ",".join(f"{c}:{cls_vrs[c]:.2f}" for c in spiking_classes)
+                if spiking_classes
+                else "PORT"
+            )
+            self.log(
+                f"FAST_CUT {today} PortVR={port_vr:.2f} Spikes={cls_tag} "
+                f"MacroG={old_gross:.2f}->{new_gross:.2f}"
+            )
+            return True
+        return False
+
     def _rebalance_step(self) -> None:
         today = self.time.date()
-        if today > self.max_allowed_end_date:
+        if (not self.live_mode) and self.max_allowed_end_date is not None and today > self.max_allowed_end_date:
             raise ValueError(f"Backtest end-date violation: {today} > {self.max_allowed_end_date}")
 
         stale_xs_canceled = False
@@ -303,7 +425,7 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
         drift_limit = (
             float(self.cfg.xs_max_gross) + 0.08
             if (self.cfg.use_xs and not self.cfg.use_macro and not self.cfg.use_mr)
-            else min(float(self.cfg.max_gross) + 0.10, float(self.cfg.leverage) - 0.10)
+            else min(float(self.cfg.max_gross) + 0.07, float(self.cfg.leverage) - 0.08)
         )
         has_cached = bool(self.w_xs_cache or self.w_macro_cache or self.w_mr_cache)
         realized_gross_now, realized_xs_gross_now = current_risk_and_xs_gross(self, tpv)
@@ -369,7 +491,12 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
                 self.cfg.cov_shrinkage,
                 self.cfg.cov_min_diag,
             )
-            eq_vol_ratio_val = equity_vol_ratio(cov_fast, cov_slow)
+            eq_vol_ratio_val = equity_vol_ratio(
+                cov_fast,
+                cov_slow,
+                equity_tickers=self.cfg.equity_tickers,
+                vol_floor=float(self.cfg.vol_floor),
+            )
 
         active_sleeves: list[SleeveOutput] = []
         force_rebalance = bool(drift_breach)
@@ -380,23 +507,8 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
                 self.macro_initialized = True
                 self.rebalance_macro_flag = False
                 eq_vol_ratio_val = float(macro_out.diagnostics.get("eq_vol_ratio", eq_vol_ratio_val))
-            elif eq_vol_ratio_val > float(self.cfg.fast_derisk_vol_ratio):
-                cur_eq_long = sum(max(0.0, float(self.w_macro_cache.get(t, 0.0))) for t in self.cfg.equity_tickers)
-                if cur_eq_long > 0.10:
-                    macro_fast = generate_macro_sleeve(px_daily, cov_fast, cov_slow, self.cfg)
-                    trimmed = dict(self.w_macro_cache)
-                    new_eq_long = 0.0
-                    for t in self.cfg.equity_tickers:
-                        w_old = float(self.w_macro_cache.get(t, 0.0))
-                        if w_old > 0.0:
-                            w_new = min(w_old, max(0.0, float(macro_fast.weights.get(t, 0.0))))
-                            trimmed[t] = w_new
-                            new_eq_long += w_new
-                    if (cur_eq_long - new_eq_long) > float(self.cfg.band):
-                        self.w_macro_cache = trimmed
-                        force_rebalance = True
-                        self.fast_cuts += 1
-                        self.log(f"FAST_CUT {today} EqVR={eq_vol_ratio_val:.2f} EqLong={cur_eq_long:.2f}->{new_eq_long:.2f}")
+            elif self._apply_all_asset_fast_brake(today, px_daily, cov_fast, cov_slow):
+                force_rebalance = True
 
             active_sleeves.append(
                 SleeveOutput("macro", dict(self.w_macro_cache), float(self.cfg.macro_target_vol), {"eq_vol_ratio": eq_vol_ratio_val})
@@ -456,6 +568,7 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
             self.w_mr_cache,
             self.w_xs_cache,
             self.etf_set,
+            float(alloc_diag.get("etf_vol_scale", 1.0)),
             float(alloc_diag.get("vol_scale", 1.0)),
             self.cfg,
         )
@@ -470,6 +583,16 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
         if order_event.status == OrderStatus.SUBMITTED:
             self.total_orders += 1
             return
+
+        if order_event.status == OrderStatus.FILLED:
+            if self.live_mode:
+                self.notify.email(
+                    "anchoviemind@gmail.com",
+                    f"PathB Fill: {order_event.symbol.value}",
+                    f"{self.time} | {order_event.symbol.value} qty={order_event.fill_quantity} @ ${order_event.fill_price:.2f}",
+                )
+            return
+
         if order_event.status not in (OrderStatus.INVALID, OrderStatus.CANCELED):
             return
 
@@ -485,6 +608,13 @@ class PathBMultiSleeveAlgorithm(QCAlgorithm):
             is_untradable = sym in self.securities and (not self.securities[sym].is_tradable)
             if order_event.status == OrderStatus.CANCELED or is_untradable:
                 block_xs_key(self, str(sym.id))
+
+        if self.live_mode:
+            self.notify.email(
+                "anchoviemind@gmail.com",
+                f"PathB Order {status_label}: {sym.value}",
+                f"{self.time} | {status_label} {sym.value} qty={order_event.quantity} | {order_event.message}",
+            )
 
         if self.order_err_logs < 10:
             self.order_err_logs += 1

@@ -300,6 +300,10 @@ def apply_pretrade_short_gate(
     cap_events = 0
     qty_buf = float(algo.cfg.shortable_qty_buffer)
     max_fee = float(algo.cfg.max_borrow_fee_rate)
+    cap_map = getattr(algo, "short_cap_by_key", None)
+    if cap_map is None:
+        cap_map = {}
+        algo.short_cap_by_key = cap_map
 
     for key, target_raw in list(final_targets.items()):
         if key == algo.cfg.cash_ticker:
@@ -323,6 +327,7 @@ def apply_pretrade_short_gate(
                 final_targets[key] = 0.0 if htb else min(0.0, cur_w)
                 short_adjusted = True
                 cap_events += 1
+                cap_map[key] = cap_map.get(key, 0) + 1
                 continue
 
             if shortable_qty is not None:
@@ -333,11 +338,13 @@ def apply_pretrade_short_gate(
                     final_targets[key] = min(0.0, cur_w)
                     short_adjusted = True
                     cap_events += 1
+                    cap_map[key] = cap_map.get(key, 0) + 1
                 elif total_req_shares > max_total_short:
                     max_short_w = (max_total_short * sec_price) / tpv
                     final_targets[key] = -min(abs(target), max_short_w)
                     short_adjusted = True
                     cap_events += 1
+                    cap_map[key] = cap_map.get(key, 0) + 1
 
     if short_adjusted:
         adj_net_long = sum(
@@ -362,7 +369,8 @@ def decompose_sleeve_weights(
     w_mr_cache: dict[str, float],
     w_xs_cache: dict[str, float],
     etf_set: set[str],
-    vol_scale: float,
+    etf_vol_scale: float,
+    xs_vol_scale: float,
     cfg: PathBConfig,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
     w_macro_out: dict[str, float] = {}
@@ -385,7 +393,7 @@ def decompose_sleeve_weights(
             w_xs_out[key] = float(w_exec)
             continue
 
-        xs_part = w_x * vol_scale
+        xs_part = w_x * xs_vol_scale
         if abs(xs_part) > 1e-12:
             w_xs_out[key] = xs_part
         etf_rem = float(w_exec) - xs_part
@@ -401,7 +409,7 @@ def decompose_sleeve_weights(
                 w_macro_out[key] = w_m * ratio
                 w_mr_out[key] = w_r * ratio
             else:
-                w_m_s = min(cfg.asset_max_weight, max(cfg.asset_min_weight, w_m * vol_scale))
+                w_m_s = min(cfg.asset_max_weight, max(cfg.asset_min_weight, w_m * etf_vol_scale))
                 w_macro_out[key] = w_m_s
                 w_mr_out[key] = etf_rem - w_m_s
     return w_macro_out, w_mr_out, w_xs_out
@@ -523,8 +531,11 @@ def execute_trade_plan(
     ]
     trade_plan.sort(key=lambda item: (item[0], item[1]))
     executed_weights: dict[str, float] = dict(current_weights)
+    small_acct = tpv < 100_000.0
     xs_min_trade = float(algo.cfg.xs_min_trade_weight)
-    etf_min_trade = 0.005
+    etf_min_trade = 0.035 if small_acct else 0.005
+    bil_min_trade = float(algo.cfg.band) if small_acct else 0.005
+    tight_min_diff = 0.015 if small_acct else 0.0015
 
     proj_gross = 0.0
     for _, key, target_w, cur_w in trade_plan:
@@ -534,8 +545,11 @@ def execute_trade_plan(
             proj_gross += abs(cur_w)
             continue
         is_etf = key in algo.etf_set
-        min_diff = etf_min_trade if is_etf else xs_min_trade
-        is_full_exit = abs(target_w) <= 1e-6 and abs(cur_w) > (0.001 if is_etf else 0.0005)
+        is_bil = key == algo.cfg.cash_ticker
+        min_diff = bil_min_trade if is_bil else (etf_min_trade if is_etf else xs_min_trade)
+        bil_exit_floor = 0.03 if small_acct else 0.001
+        exit_floor = bil_exit_floor if is_bil else (0.001 if is_etf else 0.0005)
+        is_full_exit = abs(target_w) <= 1e-6 and abs(cur_w) > exit_floor
         eff_w = target_w if (is_full_exit or abs(target_w - cur_w) >= min_diff) else cur_w
         proj_gross += abs(eff_w)
     tight_reductions = bool(drift_breach or proj_gross > (float(algo.cfg.leverage) - 0.10))
@@ -547,18 +561,22 @@ def execute_trade_plan(
         if key in algo.xs_blocked_keys:
             continue
         is_etf = key in algo.etf_set
-        base_min = etf_min_trade if is_etf else xs_min_trade
+        is_bil = key == algo.cfg.cash_ticker
+        base_min = bil_min_trade if is_bil else (etf_min_trade if is_etf else xs_min_trade)
         is_reduction = abs(target_w) < abs(cur_w)
         use_tight = tight_reductions and is_reduction and (is_etf or xs_drift_breach)
-        min_diff = 0.0015 if use_tight else base_min
-        is_full_exit = abs(target_w) <= 1e-6 and abs(cur_w) > (0.001 if is_etf else 0.0005)
+        min_diff = tight_min_diff if use_tight else base_min
+        bil_exit_floor = 0.001 if tight_reductions else (0.03 if small_acct else 0.001)
+        exit_floor = bil_exit_floor if is_bil else (0.001 if is_etf else 0.0005)
+        is_full_exit = abs(target_w) <= 1e-6 and abs(cur_w) > exit_floor
         if (not is_full_exit) and abs(target_w - cur_w) < min_diff:
             continue
         sym = algo.key_to_symbol[key]
         if sym not in algo.securities:
             continue
         sec = algo.securities[sym]
-        if (not sec.is_tradable) or float(sec.price) <= 0.0 or (not algo.is_market_open(sym)):
+        sec_px = float(sec.price)
+        if (not sec.is_tradable) or sec_px <= 0.0 or (not algo.is_market_open(sym)):
             continue
 
         add_gross_w = abs(target_w) - abs(cur_w)
@@ -573,6 +591,9 @@ def execute_trade_plan(
                 target_w = math.copysign(capped_abs, target_w)
                 if abs(target_w - cur_w) < min_diff:
                     continue
+
+        if (not is_full_exit) and (abs(target_w - cur_w) * tpv < sec_px):
+            continue
 
         if abs(target_w) <= 1e-6:
             algo.liquidate(sym)
@@ -612,6 +633,9 @@ def charge_margin_interest(algo: Any) -> None:
     realized_gross = risk_gross_val / tpv
     if math.isfinite(realized_gross):
         algo.max_realized_gross = max(algo.max_realized_gross, realized_gross)
+
+    if algo.live_mode:
+        return
 
     excess_long = max(0.0, long_val - tpv)
     if excess_long <= 0.0:
@@ -667,6 +691,12 @@ def pair_corr(a: list[float], b: list[float]) -> str:
 def log_end_summary(algo: Any) -> None:
     tpv = float(algo.portfolio.total_portfolio_value)
     total_ret = (tpv / float(algo.cfg.starting_cash)) - 1.0
+    cap_map = getattr(algo, "short_cap_by_key", {})
+    cap_str = (
+        ",".join(f"{k}:{v}" for k, v in sorted(cap_map.items(), key=lambda item: (-item[1], item[0])))
+        if cap_map
+        else "none"
+    )
     algo.log(
         f"END | TPV={tpv:.2f} Ret={total_ret:.4f} "
         f"MacroAttr=${algo.macro_cum_pnl:.0f} MRAttr=${algo.mr_cum_pnl:.0f} "
@@ -679,5 +709,6 @@ def log_end_summary(algo: Any) -> None:
     algo.log(
         f"INV | Orders={algo.total_orders} Invalid={algo.invalid_orders} Canceled={algo.canceled_orders} "
         f"MaxGross={algo.max_realized_gross:.4f} FastCuts={algo.fast_cuts} "
-        f"LookaheadErr={algo.lookahead_violations} ShortCaps={algo.short_cap_events}"
+        f"LookaheadErr={algo.lookahead_violations} ShortCaps={algo.short_cap_events} "
+        f"ShortCapMap={cap_str}"
     )

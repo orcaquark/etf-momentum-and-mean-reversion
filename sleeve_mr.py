@@ -107,16 +107,17 @@ def generate_mr_sleeve(
     cfg: PathBConfig,
     prev_highs: Optional[dict[str, float]] = None,
 ) -> tuple[SleeveOutput, dict[str, int]]:
-    """Generate long-only short-horizon mean-reversion target weights and updated hold counters."""
+    """Generate long-only short-horizon mean-reversion target weights (Equity + TLT/IAU)."""
     new_state_days: dict[str, int] = {k: int(v) for k, v in state_days.items()}
     eq_vr = float(eq_vol_ratio)
     eq_vr_valid = math.isfinite(eq_vr)
+    non_eq_set = set(getattr(cfg, "mr_non_equity_tickers", ()))
 
     spy_sym = cfg.benchmark
     spy_bar = today_bars.get(spy_sym)
     spy_closes_t1 = _clean_close_series(px_daily, spy_sym)
     spy_sma200: Optional[float] = None
-    regime_ok = False
+    eq_regime_ok = False
 
     if _is_valid_bar(spy_bar) and spy_bar is not None:
         spy_close_1550 = float(spy_bar.close_px)
@@ -132,12 +133,12 @@ def generate_mr_sleeve(
             and spy_close_1550 > spy_sma200
             and eq_vr <= float(cfg.entry_vol_ratio_max)
         ):
-            regime_ok = True
+            eq_regime_ok = True
 
     active_tickers: list[str] = []
     closes_by_sym: dict[str, pd.Series] = {}
     diagnostics: dict[str, float] = {
-        "regime_ok": 1.0 if regime_ok else 0.0,
+        "regime_ok": 1.0 if eq_regime_ok else 0.0,
         "eq_vol_ratio": eq_vr if eq_vr_valid else 0.0,
     }
     if spy_sma200 is not None:
@@ -148,6 +149,7 @@ def generate_mr_sleeve(
         bar = today_bars.get(sym)
         sym_closes_t1 = _clean_close_series(px_daily, sym)
         closes_by_sym[sym] = sym_closes_t1
+        is_non_eq = sym in non_eq_set
 
         if not _is_valid_bar(bar) or bar is None:
             if prev_hold > 0:
@@ -180,11 +182,12 @@ def generate_mr_sleeve(
                 prev_high = cand_close
 
         if prev_hold > 0:
+            vol_exit = (not is_non_eq) and eq_vr_valid and eq_vr > float(cfg.exit_vol_ratio_max)
             should_exit = (
                 (prev_high is not None and close_1550 > prev_high)
                 or ibs_val > float(cfg.ibs_exit)
                 or prev_hold >= int(cfg.max_hold_days)
-                or (eq_vr_valid and eq_vr > float(cfg.exit_vol_ratio_max))
+                or vol_exit
             )
             if should_exit:
                 new_state_days[sym] = 0
@@ -192,8 +195,14 @@ def generate_mr_sleeve(
                 new_state_days[sym] = prev_hold + 1
                 active_tickers.append(sym)
         else:
+            if is_non_eq:
+                own_sma = compute_sma_latest(combined_closes, cfg.spy_sma_period)
+                sym_regime_ok = own_sma is not None and math.isfinite(own_sma) and close_1550 > own_sma
+            else:
+                sym_regime_ok = eq_regime_ok
+
             entry_signal = (
-                regime_ok
+                sym_regime_ok
                 and rsi2_val is not None
                 and ibs_val < float(cfg.ibs_entry)
                 and rsi2_val < float(cfg.rsi2_entry)

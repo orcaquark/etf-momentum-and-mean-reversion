@@ -19,7 +19,12 @@ def _safe_float(value: object) -> float:
     return 0.0
 
 
-def compute_bil_weight(net_long: float, net_short: float, cfg: PathBConfig) -> float:
+def compute_bil_weight(
+    net_long: float,
+    net_short: float,
+    cfg: PathBConfig,
+    total_risk_gross: Optional[float] = None,
+) -> float:
     """Compute unencumbered cash weight swept into BIL after margin and cash buffer."""
     cash_bil = max(
         0.0,
@@ -28,7 +33,11 @@ def compute_bil_weight(net_long: float, net_short: float, cfg: PathBConfig) -> f
         - float(cfg.short_collateral_rate) * float(net_short)
         - float(cfg.cash_buffer),
     )
-    risk_gross = float(net_long) + float(net_short)
+    risk_gross = (
+        float(net_long) + float(net_short)
+        if total_risk_gross is None
+        else float(total_risk_gross)
+    )
     margin_cap = max(0.0, float(cfg.leverage) - 0.12 - risk_gross)
     return min(cash_bil, margin_cap)
 
@@ -72,11 +81,17 @@ def _enforce_all_caps(
     xs_hedges: dict[str, float],
     cfg: PathBConfig,
     xs_gross_cap_override: Optional[float] = None,
+    mr_protected_longs: Optional[Mapping[str, float]] = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float], bool]:
-    """Enforce XS caps, per-ETF bounds, and ETF-first portfolio net/gross caps."""
+    """Enforce XS caps, per-ETF bounds, and Macro-first (MR-protected) portfolio net/gross caps."""
     w_etf: dict[str, float] = {t: _safe_float(etf_weights.get(t, 0.0)) for t in etf_tickers}
     w_xs: dict[str, float] = {k: _safe_float(xs_weights.get(k, 0.0)) for k in xs_keys}
     h_xs: dict[str, float] = {ht: _safe_float(xs_hedges.get(ht, 0.0)) for ht in cfg.xs_hedge_tickers}
+    mr_floor: dict[str, float] = (
+        {t: max(0.0, _safe_float(mr_protected_longs.get(t, 0.0))) for t in etf_tickers}
+        if mr_protected_longs is not None
+        else {t: 0.0 for t in etf_tickers}
+    )
     capped = False
 
     xs_cap = float(cfg.xs_max_stock_weight)
@@ -151,17 +166,33 @@ def _enforce_all_caps(
     max_long = float(cfg.max_net_long)
     if net_long > max_long and net_long > 0.0:
         capped = True
+        # Pass 1: Trim Macro ETF longs first so active MR pullbacks are not crowded out
         excess_long = net_long - max_long
-        red_long_by_t = {
-            t: max(0.0, w_etf[t] - max(0.0, h_xs.get(t, 0.0)))
+        red_macro_long = {
+            t: max(0.0, w_etf[t] - max(0.0, h_xs.get(t, 0.0)) - min(max(0.0, w_etf[t]), mr_floor[t]))
             for t in etf_tickers
         }
-        tot_red_long = sum(red_long_by_t.values())
-        if tot_red_long > 1e-12:
-            frac = min(1.0, excess_long / tot_red_long)
-            for t, red in red_long_by_t.items():
+        tot_red_macro = sum(red_macro_long.values())
+        if tot_red_macro > 1e-12:
+            frac = min(1.0, excess_long / tot_red_macro)
+            for t, red in red_macro_long.items():
                 if red > 0.0:
                     w_etf[t] -= red * frac
+
+        # Pass 2: If still above max_long, trim remaining ETF longs (including MR)
+        net_long, net_short, _ = _net_and_gross(w_etf, w_xs)
+        if net_long > max_long + 1e-9:
+            excess_long = net_long - max_long
+            red_long_by_t = {
+                t: max(0.0, w_etf[t] - max(0.0, h_xs.get(t, 0.0)))
+                for t in etf_tickers
+            }
+            tot_red_long = sum(red_long_by_t.values())
+            if tot_red_long > 1e-12:
+                frac = min(1.0, excess_long / tot_red_long)
+                for t, red in red_long_by_t.items():
+                    if red > 0.0:
+                        w_etf[t] -= red * frac
 
         net_long, net_short, _ = _net_and_gross(w_etf, w_xs)
         if net_long > max_long + 1e-9 and net_long > 0.0:
@@ -180,26 +211,52 @@ def _enforce_all_caps(
     max_gross = float(cfg.max_gross)
     if total_gross > max_gross and total_gross > 0.0:
         capped = True
+        # Pass 1: Trim Macro ETF gross before touching active MR longs
         excess_gross = total_gross - max_gross
-        red_gross_by_t: dict[str, float] = {}
+        red_macro_gross: dict[str, float] = {}
         for t in etf_tickers:
             v = w_etf[t]
             h = h_xs.get(t, 0.0)
             if v > max(0.0, h):
-                red_gross_by_t[t] = v - max(0.0, h)
+                prot_long = max(0.0, h) + min(v - max(0.0, h), mr_floor[t])
+                red_macro_gross[t] = max(0.0, v - prot_long)
             elif v < min(0.0, h):
-                red_gross_by_t[t] = min(0.0, h) - v
+                red_macro_gross[t] = min(0.0, h) - v
             else:
-                red_gross_by_t[t] = 0.0
-        tot_red_gross = sum(red_gross_by_t.values())
-        if tot_red_gross > 1e-12:
-            frac = min(1.0, excess_gross / tot_red_gross)
-            for t, red in red_gross_by_t.items():
+                red_macro_gross[t] = 0.0
+        tot_red_mg = sum(red_macro_gross.values())
+        if tot_red_mg > 1e-12:
+            frac = min(1.0, excess_gross / tot_red_mg)
+            for t, red in red_macro_gross.items():
                 if red > 0.0:
                     if w_etf[t] > 0.0:
                         w_etf[t] -= red * frac
                     else:
                         w_etf[t] += red * frac
+
+        # Pass 2: Trim any remaining ETF gross if needed
+        _, _, total_gross = _net_and_gross(w_etf, w_xs)
+        if total_gross > max_gross + 1e-9:
+            excess_gross = total_gross - max_gross
+            red_gross_by_t: dict[str, float] = {}
+            for t in etf_tickers:
+                v = w_etf[t]
+                h = h_xs.get(t, 0.0)
+                if v > max(0.0, h):
+                    red_gross_by_t[t] = v - max(0.0, h)
+                elif v < min(0.0, h):
+                    red_gross_by_t[t] = min(0.0, h) - v
+                else:
+                    red_gross_by_t[t] = 0.0
+            tot_red_gross = sum(red_gross_by_t.values())
+            if tot_red_gross > 1e-12:
+                frac = min(1.0, excess_gross / tot_red_gross)
+                for t, red in red_gross_by_t.items():
+                    if red > 0.0:
+                        if w_etf[t] > 0.0:
+                            w_etf[t] -= red * frac
+                        else:
+                            w_etf[t] += red * frac
 
         _, _, total_gross = _net_and_gross(w_etf, w_xs)
         if total_gross > max_gross + 1e-9 and total_gross > 0.0:
@@ -259,7 +316,7 @@ def allocate_net_portfolio(
     sync_xs_hedges: bool = False,
     allow_xs_rebalance: bool = True,
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Net ETF sleeves + XS Equity (including SPY/QQQ hedges), ETF-first vol/cap clamp, deadband, fill BIL."""
+    """Net ETF sleeves + XS Equity, MR-protected vol/cap clamp, drift-tolerant deadband, fill BIL."""
     c = PathBConfig() if cfg is None else cfg
     etf_tickers = c.risk_tickers
     etf_set = set(etf_tickers)
@@ -323,16 +380,31 @@ def allocate_net_portfolio(
         t: w_etf_dir[t] * etf_vol_scale + xs_hedges.get(t, 0.0) * xs_vol_scale
         for t in etf_tickers
     }
+    mr_protected = {t: max(0.0, mr_weights[t] * etf_vol_scale) for t in etf_tickers}
     w_xs_scaled = {k: w_xs_stocks[k] * xs_vol_scale for k in xs_keys}
     xs_hedges_scaled = {ht: hv * xs_vol_scale for ht, hv in xs_hedges.items()}
 
     w_etf_cap, w_xs_cap, xs_hedges_cap, step3_capped = _enforce_all_caps(
-        w_etf_scaled, w_xs_scaled, etf_tickers, xs_keys, mr_active_set, xs_hedges_scaled, c
+        w_etf_scaled,
+        w_xs_scaled,
+        etf_tickers,
+        xs_keys,
+        mr_active_set,
+        xs_hedges_scaled,
+        c,
+        mr_protected_longs=mr_protected,
     )
 
     cur_etf = {t: _safe_float(current_weights.get(t, 0.0)) for t in etf_tickers}
     cur_xs = {k: _safe_float(current_weights.get(k, 0.0)) for k in xs_keys}
-    cur_breach = _has_cap_breach(cur_etf, cur_xs, etf_tickers, xs_keys, mr_active_set, xs_hedges_cap, c)
+    drift_tol = float(c.cap_drift_tol)
+    cur_breach = _has_cap_breach(
+        cur_etf, cur_xs, etf_tickers, xs_keys, mr_active_set, xs_hedges_cap, c, tol=drift_tol
+    )
+    cur_nl, cur_ns, cur_g = _net_and_gross(cur_etf, cur_xs)
+    nl_breach = cur_nl > float(c.max_net_long) + drift_tol
+    ns_breach = cur_ns > float(c.max_net_short) + drift_tol
+    g_breach = cur_g > float(c.max_gross) + drift_tol
 
     etf_band = float(c.band)
     xs_band = float(c.xs_stock_band)
@@ -352,21 +424,27 @@ def allocate_net_portfolio(
         h_val = xs_hedges_cap.get(t, 0.0)
         lower_w = min_w + min(0.0, h_val)
         upper_w = (mr_max_w if t in mr_active_set else base_max_w) + max(0.0, h_val)
-        mr_changed = abs(mr_weights[t]) > zero_eps or abs(prev_mr_clean[t]) > zero_eps
+        mr_entry_exit = (abs(mr_weights[t]) > zero_eps) != (abs(prev_mr_clean[t]) > zero_eps)
         sign_change = (
             (abs(cur) <= zero_eps and abs(target) > zero_eps)
             or (abs(target) <= zero_eps and abs(cur) > zero_eps)
             or (cur > zero_eps and target < -zero_eps)
             or (cur < -zero_eps and target > zero_eps)
         )
-        cur_asset_breach = cur < (lower_w - 1e-9) or cur > (upper_w + 1e-9)
+        cur_asset_breach = cur < (lower_w - drift_tol) or cur > (upper_w + drift_tol)
+        # Only bypass BAND on portfolio cap drift for positions that reduce the breaching side
+        helps_breach = (
+            (nl_breach and cur > zero_eps and target < cur)
+            or (ns_breach and cur < -zero_eps and target > cur)
+            or (g_breach and abs(target) < abs(cur))
+        )
         xs_hedge_sync = sync_xs_hedges and (t in hedge_set)
 
         bypass = (
             force_rebalance
-            or cur_breach
             or cur_asset_breach
-            or mr_changed
+            or helps_breach
+            or mr_entry_exit
             or sign_change
             or xs_hedge_sync
         )
@@ -408,24 +486,33 @@ def allocate_net_portfolio(
                 band_held_count += 1
 
     post_band_breach = _has_cap_breach(
-        w_etf_band, w_xs_band, etf_tickers, xs_keys, mr_active_set, xs_hedges_cap, c
+        w_etf_band, w_xs_band, etf_tickers, xs_keys, mr_active_set, xs_hedges_cap, c, tol=drift_tol
     )
     hard_cap_breach = cur_breach or post_band_breach
 
-    post_xs_gross_cap = float(c.xs_max_gross) if allow_xs_rebalance else float(c.xs_max_gross) + 0.06
-    final_etf, final_xs, final_xs_hedges, _ = _enforce_all_caps(
-        w_etf_band,
-        w_xs_band,
-        etf_tickers,
-        xs_keys,
-        mr_active_set,
-        xs_hedges_cap,
-        c,
-        xs_gross_cap_override=post_xs_gross_cap,
-    )
+    if post_band_breach or force_rebalance:
+        post_xs_gross_cap = float(c.xs_max_gross) if allow_xs_rebalance else float(c.xs_max_gross) + 0.06
+        final_etf, final_xs, final_xs_hedges, _ = _enforce_all_caps(
+            w_etf_band,
+            w_xs_band,
+            etf_tickers,
+            xs_keys,
+            mr_active_set,
+            xs_hedges_cap,
+            c,
+            xs_gross_cap_override=post_xs_gross_cap,
+            mr_protected_longs=mr_protected,
+        )
+    else:
+        final_etf, final_xs, final_xs_hedges = w_etf_band, w_xs_band, xs_hedges_cap
 
     final_net_long, final_net_short, final_gross = _net_and_gross(final_etf, final_xs)
-    w_bil = compute_bil_weight(final_net_long, final_net_short, c)
+    non_mr_etf = {
+        t: (w_etf_dir[t] - mr_weights[t]) * etf_vol_scale + xs_hedges.get(t, 0.0) * xs_vol_scale
+        for t in etf_tickers
+    }
+    non_mr_long, non_mr_short, _ = _net_and_gross(non_mr_etf, final_xs)
+    w_bil = compute_bil_weight(non_mr_long, non_mr_short, c, total_risk_gross=final_gross)
 
     final_targets: dict[str, float] = {t: final_etf[t] for t in etf_tickers}
     for k in xs_keys:

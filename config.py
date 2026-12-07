@@ -4,18 +4,26 @@ from typing import Optional
 
 
 # =============================================================================
-# Universe & Asset-Class Mapping (Path A v3: Macro + MR + 2-Factor Hedged XS)
+# Universe & Asset-Class Mapping (v5 Zero-Margin Dual-Momentum + Expanded MR)
+#   - 8 liquid Macro ETFs across 4 orthogonal classes (all pre-2010 inception)
+#   - 7 liquid MR ETFs (5 US Equity + TLT/IAU safe-haven mean reversion)
+#   - Long-only, MAX_NET_LONG = 1.00 -> $0 margin debit, 0 ShortCaps, full BIL carry
 # =============================================================================
-ASSET_CLASSES: tuple[str, ...] = ("Equity", "Rates", "Commodity")
+ASSET_CLASSES: tuple[str, ...] = ("Equity", "Rates", "Commodity", "FX")
 
-EQUITY_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "EFA", "EEM")
+EQUITY_TICKERS: tuple[str, ...] = ("SCHX", "SCHG", "EFA")
 RATES_TICKERS: tuple[str, ...] = ("TLT", "IEF")
-COMMODITY_TICKERS: tuple[str, ...] = ("GLD", "XLE")
+COMMODITY_TICKERS: tuple[str, ...] = ("IAU", "DBC")
+FX_TICKERS: tuple[str, ...] = ("UUP",)
 
 MACRO_TICKERS: tuple[str, ...] = (
-    EQUITY_TICKERS + RATES_TICKERS + COMMODITY_TICKERS
+    EQUITY_TICKERS
+    + RATES_TICKERS
+    + COMMODITY_TICKERS
+    + FX_TICKERS
 )
-MR_TICKERS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "XLF", "XLK", "XLI", "XLV")
+MR_TICKERS: tuple[str, ...] = ("SCHX", "SCHG", "SCHA", "XLF", "XLV", "TLT", "IAU")
+MR_NON_EQUITY_TICKERS: tuple[str, ...] = ("TLT", "IAU")
 RISK_TICKERS: tuple[str, ...] = MACRO_TICKERS + tuple(
     t for t in MR_TICKERS if t not in MACRO_TICKERS
 )
@@ -23,50 +31,54 @@ CASH_TICKER: str = "BIL"
 ALL_TICKERS: tuple[str, ...] = RISK_TICKERS + (CASH_TICKER,)
 
 ASSET_CLASS_BY_TICKER: dict[str, str] = {
-    "SPY": "Equity",
-    "QQQ": "Equity",
-    "IWM": "Equity",
+    "SCHX": "Equity",
+    "SCHG": "Equity",
     "EFA": "Equity",
-    "EEM": "Equity",
     "TLT": "Rates",
     "IEF": "Rates",
-    "GLD": "Commodity",
-    "XLE": "Commodity",
+    "IAU": "Commodity",
+    "DBC": "Commodity",
+    "UUP": "FX",
 }
 
 # =============================================================================
-# Asset-Class Risk Budgets & Asymmetric Short Rules (Sleeve 1: Macro)
+# Asset-Class Budgets (Retained for Risk/Schema Compatibility)
 # =============================================================================
 BASE_BUDGETS: dict[str, float] = {
-    "Equity": 0.45,
-    "Rates": 0.30,
-    "Commodity": 0.25,
+    "Equity": 0.40,
+    "Rates": 0.25,
+    "Commodity": 0.20,
+    "FX": 0.15,
 }
 
 MAX_BUDGETS: dict[str, float] = {
-    "Equity": 0.65,
+    "Equity": 0.60,
     "Rates": 0.45,
     "Commodity": 0.40,
+    "FX": 0.30,
 }
 
 SHORT_DEADZONES: dict[str, float] = {
-    "Equity": -0.25,
-    "Rates": -0.15,
-    "Commodity": -0.15,
+    "Equity": -1.00,
+    "Rates": -1.00,
+    "Commodity": -1.00,
+    "FX": -1.00,
 }
 
 SHORT_MULTIPLIERS: dict[str, float] = {
-    "Equity": 0.50,
-    "Rates": 0.85,
-    "Commodity": 0.85,
+    "Equity": 0.00,
+    "Rates": 0.00,
+    "Commodity": 0.00,
+    "FX": 0.00,
 }
 
 # =============================================================================
-# Sleeve 1: Macro Trend Constants (Locked Path B v2.1)
+# Sleeve 1: Monthly Concentrated Dual-Momentum Constants (v5)
 # =============================================================================
 TSMOM_LOOKBACKS: tuple[int, ...] = (21, 63, 126, 252)
 TSMOM_TANH_SCALE: float = 2.0
 MA_LOOKBACKS: tuple[int, ...] = (50, 100, 200)
+MA_TANH_SCALE: float = 1.5
 TSMOM_WEIGHT: float = 0.50
 MA_WEIGHT: float = 0.50
 
@@ -76,9 +88,14 @@ RS_TILT_MIN: float = 0.75
 RS_TILT_MAX: float = 1.25
 
 ACTIVE_SIGNAL_THRESHOLD: float = 0.05
-MACRO_TARGET_VOL: float = 0.16
-MACRO_MAX_GROSS: float = 1.75
-FAST_DERISK_VOL_RATIO: float = 1.40
+MACRO_TOP_N: int = 3
+MACRO_MAX_PER_CLASS: int = 1
+MACRO_TARGET_VOL: float = 0.14
+MACRO_MAX_GROSS: float = 1.00
+FAST_DERISK_VOL_RATIO: float = 1.50
+PORTFOLIO_FAST_DERISK_RATIO: float = 1.50
+FAST_DERISK_COOLDOWN_DAYS: int = 5
+FAST_DERISK_MIN_SCALE: float = 0.50
 
 # =============================================================================
 # Risk Engine, Covariance & Volatility Constants
@@ -94,11 +111,11 @@ ERC_TOL: float = 1e-8
 VOL_FLOOR: float = 1e-6
 
 # =============================================================================
-# Sleeve 2: Short-Horizon Mean Reversion Constants (Locked Path B v2.1)
+# Sleeve 2: Expanded Short-Horizon Mean Reversion Constants (v5)
 # =============================================================================
-MR_TARGET_VOL: float = 0.10
-MR_MAX_TICKER_WEIGHT: float = 0.30
-MR_MAX_GROSS: float = 0.80
+MR_TARGET_VOL: float = 0.14
+MR_MAX_TICKER_WEIGHT: float = 0.35
+MR_MAX_GROSS: float = 0.90
 IBS_ENTRY: float = 0.15
 RSI2_PERIOD: int = 2
 RSI2_ENTRY: float = 10.0
@@ -113,10 +130,7 @@ MR_LONG_ONLY: bool = True
 MR_SHORT_MULTIPLIER: float = 0.00
 
 # =============================================================================
-# Sleeve 3: Quality-Momentum US Equity + 2-Factor (SPY + QQQ) Hedge (Path A v3.7)
-#   - 150 profitable $5B+ liquid stocks (ranked by dollar volume), monthly rebalance
-#   - 50% Momentum + 50% Quality with 40% within-sector blend (no entry SMA filter)
-#   - 63d holdings-weighted (SPY, QQQ) beta hedge, sized at 0.50x long / 1.10x gross
+# Sleeve 3: Disabled for $10k Reg T (Retained for Schema Compatibility)
 # =============================================================================
 XS_UNIVERSE_SIZE: int = 150
 XS_MIN_PRICE: float = 10.0
@@ -148,51 +162,51 @@ XS_BETA_HEDGE_RATIO: float = 1.00
 XS_TECH_HEDGE_SHRINK: float = 0.40
 XS_QQQ_HEDGE_MIN_RATIO: float = -0.25
 XS_QQQ_HEDGE_MAX_RATIO: float = 0.25
-XS_HEDGE_TICKER: str = "SPY"
-XS_TECH_HEDGE_TICKER: str = "QQQ"
-XS_HEDGE_TICKERS: tuple[str, ...] = ("SPY", "QQQ")
+XS_HEDGE_TICKER: str = "SCHX"
+XS_TECH_HEDGE_TICKER: str = "SCHG"
+XS_HEDGE_TICKERS: tuple[str, ...] = ("SCHX", "SCHG")
 
 XS_TARGET_VOL: float = 0.05
-XS_MAX_GROSS: float = 1.10
+XS_MAX_GROSS: float = 1.00
 XS_MAX_STOCK_WEIGHT: float = 0.045
 XS_COV_SHRINKAGE: float = 0.25
 XS_STOCK_BAND: float = 0.008
 XS_MIN_TRADE_WEIGHT: float = 0.005
 
 # =============================================================================
-# Portfolio Allocator & Collateral-Safe Cash Constants
+# Portfolio Allocator & Zero-Margin Cash Constants (v5 $10k-Native)
 # =============================================================================
-PORTFOLIO_TARGET_VOL: float = 0.16
-MIN_PORT_VOL: float = 0.08
-ASSET_MIN_WEIGHT: float = -0.25
+PORTFOLIO_TARGET_VOL: float = 0.14
+MIN_PORT_VOL: float = 0.05
+ASSET_MIN_WEIGHT: float = 0.00
 ASSET_MAX_WEIGHT: float = 0.40
 MR_ASSET_MAX_WEIGHT: float = 0.45
-MAX_NET_SHORT: float = 1.15
-MAX_NET_LONG: float = 1.55
-MAX_GROSS: float = 2.30
-CASH_BUFFER: float = 0.03
-BAND: float = 0.03
-# Variation-margin cash haircut on short exposure (100% of short proceeds are credited to cash)
+MAX_NET_SHORT: float = 0.00
+MAX_NET_LONG: float = 1.00
+MAX_GROSS: float = 1.00
+CASH_BUFFER: float = 0.02
+BAND: float = 0.05
+CAP_DRIFT_TOL: float = 0.03
 SHORT_COLLATERAL_RATE: float = 0.10
 MAX_BORROW_FEE_RATE: float = 0.03
 SHORTABLE_QTY_BUFFER: float = 0.95
 
 # =============================================================================
-# LEAN Runtime, Ablation & Holdout Protocol Constants
+# LEAN Runtime, IBKR Pro Tiered ($10k) Friction & Holdout Protocol Constants
 # =============================================================================
-STARTING_CASH: int = 10_000_000
-LEVERAGE: float = 2.5
-BENCHMARK: str = "SPY"
+STARTING_CASH: int = 10_000
+LEVERAGE: float = 2.0
+BENCHMARK: str = "SCHX"
 USE_MACRO: bool = True
 USE_MR: bool = True
-USE_XS: bool = True
+USE_XS: bool = False
 TRAIN_START: str = "2012-01-03"
 TRAIN_END: str = "2024-12-30"
 WINDOW_C_LOCKED_START: str = "2025-01-02"
 WINDOW_C_END: str = "2026-12-03"
 RUN_WINDOW_C: bool = True
-MARGIN_SPREAD_BPS: float = 50.0
-MARGIN_SPREAD_RATE: float = 0.005
+MARGIN_SPREAD_BPS: float = 150.0
+MARGIN_SPREAD_RATE: float = 0.015
 
 TBILL_RATE_BY_YEAR: dict[int, float] = {
     2012: 0.0009,
@@ -239,14 +253,16 @@ def _default_tbill_rate_by_year() -> dict[int, float]:
 
 @dataclass(frozen=True)
 class PathBConfig:
-    """Frozen configuration contract passed across Path B & Path A v3 modules."""
+    """Frozen configuration contract for v5 Zero-Margin Dual-Momentum + Expanded MR."""
 
     asset_classes: tuple[str, ...] = ASSET_CLASSES
     equity_tickers: tuple[str, ...] = EQUITY_TICKERS
     rates_tickers: tuple[str, ...] = RATES_TICKERS
     commodity_tickers: tuple[str, ...] = COMMODITY_TICKERS
+    fx_tickers: tuple[str, ...] = FX_TICKERS
     macro_tickers: tuple[str, ...] = MACRO_TICKERS
     mr_tickers: tuple[str, ...] = MR_TICKERS
+    mr_non_equity_tickers: tuple[str, ...] = MR_NON_EQUITY_TICKERS
     risk_tickers: tuple[str, ...] = RISK_TICKERS
     cash_ticker: str = CASH_TICKER
     all_tickers: tuple[str, ...] = ALL_TICKERS
@@ -264,6 +280,7 @@ class PathBConfig:
     tsmom_lookbacks: tuple[int, ...] = TSMOM_LOOKBACKS
     tsmom_tanh_scale: float = TSMOM_TANH_SCALE
     ma_lookbacks: tuple[int, ...] = MA_LOOKBACKS
+    ma_tanh_scale: float = MA_TANH_SCALE
     tsmom_weight: float = TSMOM_WEIGHT
     ma_weight: float = MA_WEIGHT
     rs_lookback: int = RS_LOOKBACK
@@ -271,9 +288,14 @@ class PathBConfig:
     rs_tilt_min: float = RS_TILT_MIN
     rs_tilt_max: float = RS_TILT_MAX
     active_signal_threshold: float = ACTIVE_SIGNAL_THRESHOLD
+    macro_top_n: int = MACRO_TOP_N
+    macro_max_per_class: int = MACRO_MAX_PER_CLASS
     macro_target_vol: float = MACRO_TARGET_VOL
     macro_max_gross: float = MACRO_MAX_GROSS
     fast_derisk_vol_ratio: float = FAST_DERISK_VOL_RATIO
+    portfolio_fast_derisk_ratio: float = PORTFOLIO_FAST_DERISK_RATIO
+    fast_derisk_cooldown_days: int = FAST_DERISK_COOLDOWN_DAYS
+    fast_derisk_min_scale: float = FAST_DERISK_MIN_SCALE
 
     trading_days_per_year: int = TRADING_DAYS_PER_YEAR
     ewma_fast_span: int = EWMA_FAST_SPAN
@@ -348,6 +370,7 @@ class PathBConfig:
     max_gross: float = MAX_GROSS
     cash_buffer: float = CASH_BUFFER
     band: float = BAND
+    cap_drift_tol: float = CAP_DRIFT_TOL
     short_collateral_rate: float = SHORT_COLLATERAL_RATE
     max_borrow_fee_rate: float = MAX_BORROW_FEE_RATE
     shortable_qty_buffer: float = SHORTABLE_QTY_BUFFER
@@ -369,6 +392,14 @@ class PathBConfig:
         default_factory=_default_tbill_rate_by_year
     )
 
+    def tickers_by_class(self) -> dict[str, tuple[str, ...]]:
+        """Return mapping from asset-class name to its Macro ticker tuple."""
+        grouped: dict[str, list[str]] = {cls_name: [] for cls_name in self.asset_classes}
+        for ticker in self.macro_tickers:
+            cls_name = self.asset_class_by_ticker[ticker]
+            grouped[cls_name].append(ticker)
+        return {cls_name: tuple(t_list) for cls_name, t_list in grouped.items()}
+
 
 def validate_config(cfg: Optional[PathBConfig] = None) -> None:
     """Validate budget sums, factor weights, reachability, and universe invariants."""
@@ -377,18 +408,29 @@ def validate_config(cfg: Optional[PathBConfig] = None) -> None:
     assert set(c.base_budgets.keys()) == set(c.asset_classes)
     assert abs(sum(float(v) for v in c.base_budgets.values()) - 1.0) <= 1e-12
     assert set(c.max_budgets.keys()) == set(c.asset_classes)
+    assert set(c.short_deadzones.keys()) == set(c.asset_classes)
+    assert set(c.short_multipliers.keys()) == set(c.asset_classes)
     for cls_name in c.asset_classes:
         assert 0.0 < float(c.base_budgets[cls_name]) <= float(c.max_budgets[cls_name]) <= 1.0
+        assert 0.0 <= float(c.short_multipliers[cls_name]) <= 1.0
 
     assert c.min_port_vol > 0.0
-    assert (float(c.macro_target_vol) / float(c.min_port_vol)) <= float(c.max_gross) + 1e-12
+    assert c.macro_top_n >= 1 and c.macro_max_per_class >= 1
+    assert c.macro_max_gross <= c.max_gross + 1e-12
+    assert c.ma_tanh_scale > 0.0 and c.tsmom_tanh_scale > 0.0
+    assert c.fast_derisk_vol_ratio > 1.0 and c.portfolio_fast_derisk_ratio > 1.0
+    assert c.fast_derisk_cooldown_days >= 0
+    assert 0.0 < c.fast_derisk_min_scale <= 1.0
+    assert 0.0 <= c.cap_drift_tol <= 0.08
 
     macro_set = set(c.macro_tickers)
     mr_set = set(c.mr_tickers)
     risk_set = set(c.risk_tickers)
-    assert len(c.macro_tickers) == 9 and len(macro_set) == 9
+    assert len(c.macro_tickers) == len(macro_set) and len(macro_set) >= 6
     assert risk_set == macro_set | mr_set
+    assert set(c.mr_non_equity_tickers).issubset(mr_set)
     assert set(c.asset_class_by_ticker.keys()) == macro_set
+    assert set(c.asset_class_by_ticker.values()) == set(c.asset_classes)
     assert c.cash_ticker not in risk_set
     assert c.benchmark in macro_set and c.benchmark in mr_set
     assert set(c.xs_hedge_tickers).issubset(risk_set)
@@ -417,6 +459,6 @@ def validate_config(cfg: Optional[PathBConfig] = None) -> None:
     assert 0.0 <= c.short_collateral_rate <= 1.0
 
     assert c.use_macro or c.use_mr or c.use_xs
-    assert c.leverage >= c.max_gross
+    assert c.leverage >= c.max_gross + c.cap_drift_tol
     assert c.train_start < c.train_end < c.window_c_locked_start < c.window_c_end
     assert set(range(2012, 2027)).issubset(set(c.tbill_rate_by_year.keys()))

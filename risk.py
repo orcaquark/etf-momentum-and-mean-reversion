@@ -323,14 +323,14 @@ def _cov_matrix_and_positions(
     return mat, row_pos, col_pos
 
 
-def equity_vol_ratio(
+def basket_vol_ratio(
     cov_fast: pd.DataFrame,
     cov_slow: pd.DataFrame,
-    equity_tickers: tuple[str, ...] = EQUITY_TICKERS,
+    tickers: Sequence[str],
     vol_floor: float = VOL_FLOOR,
 ) -> float:
-    """Compute ratio of fast to slow ex-ante volatility on an equal-weight equity basket."""
-    if cov_fast.empty or cov_slow.empty:
+    """Compute ratio of fast to slow ex-ante volatility on an equal-weight ticker basket."""
+    if cov_fast.empty or cov_slow.empty or not tickers:
         return 1.0
 
     fast_mat, fast_row_pos, fast_col_pos = _cov_matrix_and_positions(cov_fast)
@@ -340,7 +340,7 @@ def equity_vol_ratio(
     avail_fast_c: list[int] = []
     avail_slow_r: list[int] = []
     avail_slow_c: list[int] = []
-    for t in equity_tickers:
+    for t in tickers:
         if (
             t in fast_row_pos
             and t in fast_col_pos
@@ -389,6 +389,48 @@ def equity_vol_ratio(
     return float(ratio) if (np.isfinite(ratio) and ratio > 0.0) else 1.0
 
 
+def equity_vol_ratio(
+    cov_fast: pd.DataFrame,
+    cov_slow: pd.DataFrame,
+    equity_tickers: tuple[str, ...] = EQUITY_TICKERS,
+    vol_floor: float = VOL_FLOOR,
+) -> float:
+    """Compute ratio of fast to slow ex-ante volatility on an equal-weight equity basket."""
+    return basket_vol_ratio(cov_fast, cov_slow, equity_tickers, vol_floor=vol_floor)
+
+
+def class_vol_ratios(
+    cov_fast: pd.DataFrame,
+    cov_slow: pd.DataFrame,
+    tickers_by_class: Mapping[str, Sequence[str]],
+    vol_floor: float = VOL_FLOOR,
+) -> dict[str, float]:
+    """Compute fast-to-slow ex-ante volatility ratio for every asset class."""
+    return {
+        cls_name: basket_vol_ratio(cov_fast, cov_slow, cls_tickers, vol_floor=vol_floor)
+        for cls_name, cls_tickers in tickers_by_class.items()
+    }
+
+
+def portfolio_vol_ratio(
+    weights: Union[Mapping[str, float], pd.Series],
+    cov_fast: pd.DataFrame,
+    cov_slow: pd.DataFrame,
+    tickers: Optional[Sequence[str]] = None,
+    min_diag: float = COV_MIN_DIAG,
+    vol_floor: float = VOL_FLOOR,
+) -> float:
+    """Compute fast-to-slow ex-ante volatility ratio of the currently held portfolio."""
+    if cov_fast.empty or cov_slow.empty:
+        return 1.0
+    vol_fast = portfolio_vol(weights, cov_fast, tickers=tickers, min_diag=min_diag)
+    vol_slow = portfolio_vol(weights, cov_slow, tickers=tickers, min_diag=min_diag)
+    if vol_slow <= float(vol_floor) or not np.isfinite(vol_fast) or not np.isfinite(vol_slow):
+        return 1.0
+    ratio = vol_fast / vol_slow
+    return float(ratio) if (np.isfinite(ratio) and ratio > 0.0) else 1.0
+
+
 def compute_signed_erc(
     cov_slow: pd.DataFrame,
     cov_fast: pd.DataFrame,
@@ -396,6 +438,7 @@ def compute_signed_erc(
     asset_class: dict[str, str],
     base_budgets: dict[str, float],
     max_budgets: dict[str, float],
+    equity_tickers: tuple[str, ...] = EQUITY_TICKERS,
 ) -> tuple[pd.Series, float, float]:
     """Compute signed-covariance ERC reference weights and asymmetric portfolio volatility."""
     sig_series = (
@@ -412,7 +455,7 @@ def compute_signed_erc(
         out_index = cov_slow.index
 
     signed_ref = pd.Series(0.0, index=out_index, dtype=float)
-    eq_ratio = equity_vol_ratio(cov_fast, cov_slow)
+    eq_ratio = equity_vol_ratio(cov_fast, cov_slow, equity_tickers=equity_tickers)
 
     if cov_slow.empty or cov_fast.empty or sig_series.empty:
         return signed_ref, 0.0, eq_ratio
